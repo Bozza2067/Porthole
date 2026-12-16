@@ -3,7 +3,7 @@ Do you have a game console but no TV to play it on? Does switching between displ
 Introducing:
 # Porthole
 
-A small, low-latency viewer for a cheap USB HDMI capture dongle. (Such as (this one)[https://www.amazon.com.au/dp/B0BGMYPBF4?ref=ppx_yo2ov_dt_b_fed_asin_title] It shows the
+A small, low-latency viewer for a cheap USB HDMI capture dongle. (Such as [this one](https://www.amazon.com.au/dp/B0BGMYPBF4?ref=ppx_yo2ov_dt_b_fed_asin_title) It shows the
 dongle's video in a window or fullscreen and plays the dongle's audio. You can
 play a console (an Xbox Series S here) on the PC and share the "Porthole"
 window, with its sound, to Discord or record it in OBS.

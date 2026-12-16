@@ -9,8 +9,7 @@ It is one native C program, about 1,100 lines, built on SDL3. It does not use
 ffmpeg, GStreamer or OBS.
 
 Status: works on Linux (tested on CachyOS/Arch, KDE Plasma on Wayland,
-PipeWire 1.6, SDL 3.4). There is **no macOS version yet**; see
-[Porting to macOS](#porting-to-macos).
+PipeWire 1.6, SDL 3.4).
 
 ---
 
@@ -24,7 +23,6 @@ All of these were measured on the dongle used here, not taken from the box.
 | Video | Motion-JPEG (MJPEG) only, at usable frame rates. YUYV exists but runs at 5 to 10 fps. |
 | **720p60** | A genuine 60 fps, about 100 KB per frame. |
 | **1080p30** | A genuine 30 fps, about 200 KB per frame. Sharper picture. |
-| "1080p60" | **Fake.** Every second buffer is a 4-byte stub, so it is really 30 fps at lower quality than 1080p30. The app does not offer it. |
 | Audio | 16-bit, 48 kHz, stereo, as a USB Audio interface on the same device. |
 | Audio quirk | The chip's descriptors claim **96 kHz mono**, but it really sends **48 kHz stereo**. The Linux kernel has had a workaround since 2020 (see [Sources](#sources)), so Linux sees correct 48 kHz stereo. Other operating systems may not. |
 | Channel order | Left and right arrive swapped. `audio_session()` swaps each sample pair back before playback. |
@@ -156,7 +154,7 @@ hw:N,0 (ALSA) ──► snd_pcm_readi, 5 ms ──► feed_audio() ──► dri
      back to the driver. Frames therefore never queue up, which keeps latency
      low.
    - A buffer is unusable if the driver marks it as an error, or if it's under
-     1,000 bytes. That catches the 4-byte stubs of the fake 1080p60 mode.
+     1,000 bytes. That catches the tiny stub buffers the dongle sometimes sends.
 5. **Decoding.** libturbojpeg decodes it straight to BGRX, with its fast
    options (`TJPARAM_FASTDCT`, `TJPARAM_FASTUPSAMPLE`). That takes about 2 ms at
    1080p.
@@ -275,135 +273,6 @@ make uninstall
   (with the app closed):
   `arecord -D hw:MS2109 -f S16_LE -c2 -r48000 -d 3 -vv /dev/null`. A level
   above 0% means it's working.
-
----
-
-## Porting to macOS
-
-Notes for whoever does the port. Nothing here has been tried on a Mac yet.
-
-### What's Linux-only and must be replaced
-
-| Linux piece | Where | macOS replacement |
-|---|---|---|
-| V4L2 capture (`linux/videodev2.h`, `ioctl`, `mmap`, `poll`, `/dev/v4l/by-id` lookup) | `capture_session`, `find_device` | **SDL3 camera API**: `SDL_GetCameras`, `SDL_GetCameraSupportedFormats`, `SDL_OpenCamera`, `SDL_AcquireCameraFrame` / `SDL_ReleaseCameraFrame`. It uses AVFoundation on macOS. SDL's headers say these calls are safe from any thread, so the existing capture-thread design can stay. |
-| ALSA capture (`alsa/asoundlib.h`, `/proc/asound/.../usbid`) | `find_audio`, `audio_session` | **SDL3 audio recording**: find the device in `SDL_GetAudioRecordingDevices()` by name (likely contains "USB Video" or "MS2109"), open it with `SDL_OpenAudioDeviceStream` and a callback, and pass the data to the existing `feed_audio()`. An earlier version of this app did exactly this on Linux. |
-| fontconfig font lookup | `open_system_font` in menu.c | Try fixed paths, e.g. `/System/Library/Fonts/SFNS.ttf`, `/System/Library/Fonts/Helvetica.ttc`. SDL3_ttf opens `.ttc` (face 0). If all fail, the debug font fallback still works. |
-| `.desktop` install | Makefile | A `.app` bundle (see below). |
-
-Everything else is plain SDL3, SDL3_ttf and libturbojpeg, and should build
-unchanged:
-
-- the main loop and drawing
-- the menu
-- the settings, which go to `~/Library/Application Support/porthole/` through
-  `SDL_GetPrefPath`
-- drift correction
-- the three-buffer frame handoff
-
-### Recommended approach
-
-- **Keep Linux working.** Keep the Linux code paths and put the new ones behind
-  something like `#if defined(__APPLE__) || defined(USE_SDL_CAPTURE)`.
-- **Test the new path on Linux first.** With a `USE_SDL_CAPTURE` build flag, the
-  SDL camera and audio-recording path can be tested on Linux with the real
-  dongle before touching a Mac.
-  - **Video:** on Linux, SDL's `v4l2` and `pipewire` camera drivers both list
-    the dongle as `SDL_PIXELFORMAT_MJPG` at all its sizes.
-  - **Audio on Linux:** SDL recording needs either the PipeWire input enabled,
-    or `SDL_AUDIO_DRIVER=alsa`.
-
-### Video on macOS
-
-- **Frame format.** AVFoundation usually decodes MJPEG itself and gives
-  uncompressed frames, such as NV12 or YUY2. Check `frame->format`:
-  - **`SDL_PIXELFORMAT_MJPG`:** decode with libturbojpeg as now.
-  - **Anything else:** copy the planes and create the texture in that same
-    format. Pass the frame's colorspace through
-    `SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER`, so colours stay right without
-    a software conversion.
-  - **Code change:** the `Frame` struct needs `format` and `pitch` fields for this.
-- **Choosing a mode.** Request 1280×720 at 60/1 and 1920×1080 at 30/1. Don't
-  offer 1080p60 even if it's listed; it's fake (see the hardware table).
-- **Camera permission.** macOS asks the user for camera permission.
-  `SDL_OpenCamera` returns immediately, and frames arrive only after approval.
-  Watch for `SDL_EVENT_CAMERA_DEVICE_APPROVED` / `_DENIED`, or poll
-  `SDL_GetCameraPermissionState`. If it's denied, show "Allow camera access in
-  System Settings > Privacy & Security > Camera".
-- **Waking the main thread.** SDL has no "new camera frame" event. Either poll
-  `SDL_AcquireCameraFrame` in the capture thread with a ~1 ms sleep, or check it
-  from the main loop with a short wait timeout.
-
-### Audio on macOS: the MS2109 quirk
-
-- **The likely problem.** macOS has no equivalent of Linux's kernel workaround,
-  so CoreAudio will probably report the dongle as **96 kHz, 1 channel**. Its
-  bytes are really 48 kHz stereo, 16-bit little-endian, interleaved.
-- **The fix.**
-  1. Check `SDL_GetAudioDeviceFormat()`.
-  2. If it reports 96000 Hz with 1 channel, open the stream as S16LE, 1 channel,
-     96000 Hz, so SDL doesn't convert anything.
-  3. Treat the bytes as S16LE, 2 channels, 48000 Hz before `feed_audio()`.
-- **Channel order.** The Linux kernel also shifts the stream by 2 bytes (one
-  sample) because the left and right channels arrive swapped. Expect the same:
-  if left and right are swapped, or channels sound wrong, drop the first 2 bytes
-  of the stream once, or swap pairs.
-- **Verify all of this on the real device.** Record a few seconds and check it
-  sounds normal, with nothing doubled, slowed, sped up or buzzing.
-- **Microphone permission.** macOS asks for this too; SDL handles the request,
-  but the app needs a usage description (below).
-- **Device stays visible.** The dongle can't be hidden from other macOS apps the
-  way the PipeWire profile hides it on Linux. It will still appear as a
-  microphone in Discord, so pick the real mic there.
-
-### App bundle (required for permissions)
-
-macOS only shows camera and microphone permission prompts for an app with an
-`Info.plist` describing them. Running a bare binary from a terminal can make the
-permission belong to the terminal instead. Build an `Porthole.app`:
-
-```
-Porthole.app/Contents/Info.plist      CFBundleIdentifier (e.g. local.porthole),
-                                       CFBundleName "Porthole", CFBundleExecutable,
-                                       NSCameraUsageDescription, NSMicrophoneUsageDescription,
-                                       NSHighResolutionCapable
-Porthole.app/Contents/MacOS/porthole
-```
-
-Sign it ad hoc after building: `codesign --force --deep -s - "Porthole.app"`.
-
-Dependencies come from Homebrew: `brew install sdl3 sdl3_ttf jpeg-turbo pkg-config`.
-Check the formula names with `brew search`.
-
-### macOS details
-
-- **Keys.** SDL reports Option as Alt, so the Alt-tap toggle works on the Option
-  key. Change the labels shown in the menu ("Alt" → "Option", "Ctrl+Q" →
-  "Cmd+Q"). SDL's default macOS app menu already sends a quit event for Cmd+Q.
-- **Fullscreen.** SDL's fullscreen on macOS uses its own Space; check that
-  Esc, F and double-click still behave.
-- **Retina screens.** Coordinates can differ from pixels.
-  `SDL_ConvertEventToRenderCoordinates` is already used for mouse events, and
-  `SDL_GetRenderOutputSize` for layout. Check that the menu lines up at 2× scale.
-- **Discord.** Whether Discord on macOS can share a single app's audio together
-  with its window is **unverified**.
-
-### Checklist for the Mac session
-
-1. Build on Linux with the SDL camera and recording path, and confirm it matches
-   the V4L2/ALSA numbers above (60 fps at 720p60, 30 fps at 1080p30, audio
-   queue near 30 ms, no dropouts).
-2. Build `Porthole.app` on macOS, launch it, and grant camera and microphone
-   access.
-3. Check which formats and frame rates the dongle offers on macOS (log
-   `SDL_GetCameraSupportedFormats`).
-4. Check the audio format the dongle reports; apply the 96k-mono → 48k-stereo
-   fix if needed. Listen for correct speed and channel order.
-5. Check latency with the statistics overlay. Timestamps from the SDL camera
-   come from `SDL_AcquireCameraFrame`'s `timestampNS`. On macOS that clock may
-   differ from the main thread's, so compare carefully.
-6. Test the menu, every key, fullscreen in and out, and unplugging and
-   replugging the dongle.
 
 ---
 
